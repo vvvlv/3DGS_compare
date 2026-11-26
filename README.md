@@ -21,8 +21,19 @@ Optional: `PORT=8080 HOST=0.0.0.0 ./serve.sh`
 
 | Mode | Behavior |
 |---|---|
-| **Experiment** | Pick an experiment (e.g. `fair5`); all of its models load and layout auto-picks (1 / 2 / ≤4 / ≤6 → single / dual / 2×2 / 2×3). |
+| **Experiment** | Pick an experiment (e.g. `comparison_report_truck`); all of its models load and layout auto-picks (1 / 2 / ≤4 / ≤6 / ≤8 → single / dual / 2×2 / 2×3 / 2×4). Demo sets sit under the **Demo** group. |
 | **Custom** | Manually choose layout and which model goes in each panel. |
+
+Live-demo pins (also listed under `pipeline/experiments/DEMO.md`):
+
+- `comparison_report_truck` — full 8-cell 2×4
+- `comparison_report_truck_6` — lean 6-cell 2×3 (default)
+
+Re-register with:
+
+```bash
+python3 launcher/scripts/register_demo_comparison_report_truck.py
+```
 
 Experiments are grouped from each method’s `experiment` field (or a `[tag]` label prefix). Optional manifest keys: `default_viewer_mode`, `default_experiment`, `experiments: [{ id, label, methods }]`.
 
@@ -89,7 +100,7 @@ Select **Experiment → Dummy — Training Explorer**, open **Training Explorer*
 
 Click view to pointer-lock · WASD + Space/Ctrl move (camera-relative) · Q/E roll · mouse look · Shift boost · hold RMB for fine control · Tab to exit.
 
-**Layout (custom):** single · side-by-side · 2×2 · 2×3.  
+**Layout (custom):** single · side-by-side · 2×2 · 2×3 · 2×4.  
 **Load .ply:** open a Gaussian PLY from disk (see below).  
 **Settings:** look / move sliders (saved in `localStorage`).  
 **Training Explorer:** side panel + capture scrubber (see above).

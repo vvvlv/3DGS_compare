@@ -114,6 +114,25 @@ export function initHQ(api) {
     applyCurrentView();
   }
 
+  function collectPreviewIters(report, exp, cap) {
+    const out = new Set();
+    const add = (v) => {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) out.add(n);
+    };
+    for (const n of cap?.iterations || []) add(n);
+    const rows = [
+      ...(Array.isArray(report?.methods) ? report.methods : []),
+      ...((exp?.methodIds || []).map((id) => api.getMethodById().get(id)).filter(Boolean)),
+    ];
+    for (const row of rows) {
+      for (const p of row.preview_series || []) add(p?.iteration);
+      for (const k of Object.keys(row.preview_urls || {})) add(k);
+      for (const k of Object.keys(row.checkpoints || row.checkpoint_urls || {})) add(k);
+    }
+    return [...out].sort((a, b) => a - b);
+  }
+
   function setCaptureIters(iters) {
     const list = (Array.isArray(iters) && iters.length ? iters : [])
       .map(Number)
@@ -367,7 +386,6 @@ export function initHQ(api) {
       }
     }
     const cap = activeReport?.capture || exp?.capture || {};
-    setCaptureIters(cap.iterations);
     // Enrich method entries from the report so scrubbing works even if the
     // manifest omitted checkpoint/preview maps.
     if (activeReport?.methods) {
@@ -381,6 +399,7 @@ export function initHQ(api) {
         }
         if (row.preview_urls) existing.preview_urls = row.preview_urls;
         if (row.preview_series) existing.preview_series = row.preview_series;
+        if (row.trace) existing.trace = row.trace;
         let touched = false;
         if (row.create_seconds != null && existing.create_seconds == null) {
           existing.create_seconds = row.create_seconds;
@@ -396,6 +415,9 @@ export function initHQ(api) {
         if (touched) api.refreshMethodOptionLabel?.(vid);
       }
     }
+    // Scrubber steps = union of every method's real preview iters (not the
+    // YAML capture list alone — that often only lists 5k/10k/…).
+    setCaptureIters(collectPreviewIters(activeReport, exp, cap));
     if (explorerOpen) renderPanel();
     // Do not auto-swap PLYs on every experiment load — stay on final models
     // until the user scrubs. Only refresh rendered overlays if already in that mode.
@@ -542,6 +564,8 @@ export function initHQ(api) {
     const psnrSeries = [];
     const ssimSeries = [];
     const lpipsSeries = [];
+    const psnrTimeSeries = [];
+    const lpipsTimeSeries = [];
     for (const r of rows) {
       const series = Array.isArray(r.preview_series) ? r.preview_series : [];
       const pts = series
@@ -559,16 +583,44 @@ export function initHQ(api) {
       if (psnrPts.length >= 2) psnrSeries.push({ label: shortLabel(r), points: psnrPts });
       if (ssimPts.length >= 2) ssimSeries.push({ label: shortLabel(r), points: ssimPts });
       if (lpipsPts.length >= 2) lpipsSeries.push({ label: shortLabel(r), points: lpipsPts });
+
+      const psnrTime = previewMetricVsMinutes(r, "psnr");
+      const lpipsTime = previewMetricVsMinutes(r, "lpips");
+      if (psnrTime.length >= 2) psnrTimeSeries.push({ label: shortLabel(r), points: psnrTime });
+      if (lpipsTime.length >= 2) lpipsTimeSeries.push({ label: shortLabel(r), points: lpipsTime });
     }
-    if (psnrSeries.length || ssimSeries.length || lpipsSeries.length) {
+    if (
+      psnrSeries.length ||
+      ssimSeries.length ||
+      lpipsSeries.length ||
+      psnrTimeSeries.length ||
+      lpipsTimeSeries.length
+    ) {
       const heading = document.createElement("h4");
       heading.textContent = "Checkpoint evaluation";
       chartsEl.appendChild(heading);
       const hint = document.createElement("p");
       hint.className = "muted";
       hint.style.margin = "0 0 8px";
-      hint.textContent = "Fixed-POV preview scores at capture iterations. Click a point to scrub.";
+      hint.textContent =
+        "Fixed-POV preview scores at capture steps. Time uses training wall clock from the trace. Click a point to scrub.";
       chartsEl.appendChild(hint);
+    }
+    if (psnrTimeSeries.length) {
+      chartsEl.appendChild(
+        multiLineChart("PSNR vs time (min)", psnrTimeSeries, {
+          onPointClick: (iter) => jumpToIter(iter),
+          xLabel: "wall-clock (min)",
+        }),
+      );
+    }
+    if (lpipsTimeSeries.length) {
+      chartsEl.appendChild(
+        multiLineChart("LPIPS vs time (min)", lpipsTimeSeries, {
+          onPointClick: (iter) => jumpToIter(iter),
+          xLabel: "wall-clock (min)",
+        }),
+      );
     }
     if (psnrSeries.length) {
       chartsEl.appendChild(multiLineChart("PSNR vs iteration", psnrSeries, { onPointClick: (iter) => jumpToIter(iter) }));
@@ -582,31 +634,35 @@ export function initHQ(api) {
 
     // Training traces (loss / VRAM).
     const lossSeries = [];
-    const vramSeries = [];
+    const vramPeakSeries = [];
+    const vramLiveSeries = [];
     const gsSeries = [];
     for (const r of rows) {
       if (!Array.isArray(r.trace) || !r.trace.length) continue;
       const lossPts = r.trace
         .filter((t) => t.step != null && t.loss != null)
         .map((t) => ({ x: t.step, y: t.loss }));
-      const vramPts = r.trace
-        .filter((t) => (t.step != null || t.elapsed_seconds != null) && t.vram_mib != null)
-        .map((t) => ({ x: t.step != null ? t.step : t.elapsed_seconds, y: t.vram_mib }));
-      const gsPts = r.trace
-        .filter((t) => t.step != null && t.num_gaussians != null)
-        .map((t) => ({ x: t.step, y: t.num_gaussians }));
+      const peakPts = vramPeakSeriesPoints(r);
+      const livePts = vramLiveSeriesPoints(r);
+      const gsPts = gaussianSeriesPoints(r);
       if (lossPts.length >= 2) lossSeries.push({ label: shortLabel(r), points: lossPts });
-      if (vramPts.length >= 2) vramSeries.push({ label: shortLabel(r), points: vramPts });
+      if (peakPts.length >= 2) vramPeakSeries.push({ label: shortLabel(r), points: peakPts });
+      if (livePts.length >= 2) vramLiveSeries.push({ label: shortLabel(r), points: livePts });
       if (gsPts.length >= 2) gsSeries.push({ label: shortLabel(r), points: gsPts });
     }
-    if (lossSeries.length || vramSeries.length || gsSeries.length) {
+    if (lossSeries.length || vramPeakSeries.length || vramLiveSeries.length || gsSeries.length) {
       const heading = document.createElement("h4");
       heading.textContent = "Training";
       chartsEl.appendChild(heading);
     }
     if (lossSeries.length) chartsEl.appendChild(multiLineChart("Loss vs step", lossSeries));
     if (gsSeries.length) chartsEl.appendChild(multiLineChart("Gaussians vs step", gsSeries));
-    if (vramSeries.length) chartsEl.appendChild(multiLineChart("VRAM MiB vs step", vramSeries));
+    if (vramLiveSeries.length) {
+      chartsEl.appendChild(multiLineChart("VRAM MiB vs step (live)", vramLiveSeries));
+    }
+    if (vramPeakSeries.length) {
+      chartsEl.appendChild(multiLineChart("VRAM MiB vs step (peak)", vramPeakSeries));
+    }
 
     if (!chartsEl.children.length) {
       chartsEl.innerHTML = `<p class="muted">No training traces or checkpoint preview scores yet.</p>`;
@@ -632,6 +688,168 @@ export function initHQ(api) {
 
 function shortLabel(r) {
   return String(r.label || r.method || "").replace(/^\[[^\]]+\]\s*/, "");
+}
+
+/** Sorted (step, elapsed_seconds) pairs from a method trace. */
+function stepElapsedLadder(r) {
+  const trace = Array.isArray(r.trace) ? r.trace : [];
+  const byStep = new Map();
+  for (const t of trace) {
+    if (t.step == null || t.elapsed_seconds == null) continue;
+    const step = Number(t.step);
+    const el = Number(t.elapsed_seconds);
+    if (!Number.isFinite(step) || !Number.isFinite(el)) continue;
+    byStep.set(step, el);
+  }
+  return [...byStep.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([step, elapsed]) => ({ step, elapsed }));
+}
+
+/** Linear interpolate wall-clock seconds at a capture iteration. */
+function elapsedAtIteration(ladder, iteration) {
+  if (!ladder.length) return null;
+  const it = Number(iteration);
+  if (!Number.isFinite(it)) return null;
+  if (it <= ladder[0].step) return ladder[0].elapsed;
+  if (it >= ladder[ladder.length - 1].step) return ladder[ladder.length - 1].elapsed;
+  for (let i = 1; i < ladder.length; i++) {
+    const a = ladder[i - 1];
+    const b = ladder[i];
+    if (it > b.step) continue;
+    if (b.step === a.step) return b.elapsed;
+    const t = (it - a.step) / (b.step - a.step);
+    return a.elapsed + t * (b.elapsed - a.elapsed);
+  }
+  return null;
+}
+
+/**
+ * Preview metric vs wall-clock minutes.
+ * Points keep `iter` so scrub clicks still jump to the capture step.
+ */
+function previewMetricVsMinutes(r, metricKey) {
+  const series = Array.isArray(r.preview_series) ? r.preview_series : [];
+  const ladder = stepElapsedLadder(r);
+  if (ladder.length < 2) return [];
+  return series
+    .filter((p) => p.iteration != null && p[metricKey] != null)
+    .map((p) => {
+      const el = elapsedAtIteration(ladder, p.iteration);
+      if (el == null) return null;
+      return {
+        x: el / 60.0,
+        y: Number(p[metricKey]),
+        iter: Number(p.iteration),
+      };
+    })
+    .filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+    .sort((a, b) => a.x - b.x || a.iter - b.iter);
+}
+
+/**
+ * Live nvidia-smi polls only (`event=vram`). Current use during training, not peak.
+ */
+function vramLiveSeriesPoints(r) {
+  const trace = Array.isArray(r.trace) ? r.trace : [];
+  return trace
+    .filter(
+      (t) =>
+        t.event === "vram" &&
+        t.vram_mib != null &&
+        (t.step != null || t.elapsed_seconds != null),
+    )
+    .map((t) => ({
+      x: t.step != null ? Number(t.step) : Number(t.elapsed_seconds),
+      y: Number(t.vram_mib),
+      elapsed: t.elapsed_seconds != null ? Number(t.elapsed_seconds) : null,
+    }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .sort((a, b) => {
+      if (a.x !== b.x) return a.x - b.x;
+      if (a.elapsed != null && b.elapsed != null) return a.elapsed - b.elapsed;
+      return 0;
+    })
+    .map((p) => ({ x: p.x, y: p.y }));
+}
+
+/**
+ * Running peak VRAM vs step.
+ * Traces mix step rows (running peak) with nvidia-smi polls (current use). Plotting
+ * both raw draws a comb of fake dips; the peak envelope is the capacity curve.
+ */
+function vramPeakSeriesPoints(r) {
+  const trace = Array.isArray(r.trace) ? r.trace : [];
+  const raw = trace
+    .filter((t) => t.vram_mib != null && (t.step != null || t.elapsed_seconds != null))
+    .map((t) => ({
+      x: t.step != null ? Number(t.step) : Number(t.elapsed_seconds),
+      y: Number(t.vram_mib),
+      elapsed: t.elapsed_seconds != null ? Number(t.elapsed_seconds) : null,
+    }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .sort((a, b) => {
+      if (a.x !== b.x) return a.x - b.x;
+      if (a.elapsed != null && b.elapsed != null) return a.elapsed - b.elapsed;
+      return 0;
+    });
+  let peak = 0;
+  const out = [];
+  for (const p of raw) {
+    peak = Math.max(peak, p.y);
+    if (!out.length || out[out.length - 1].x !== p.x || out[out.length - 1].y !== peak) {
+      out.push({ x: p.x, y: peak });
+    }
+  }
+  // Keep first, last, and peak changes only.
+  const slim = [];
+  for (let i = 0; i < out.length; i++) {
+    if (i === 0 || i === out.length - 1 || out[i].y !== out[i - 1].y) {
+      slim.push(out[i]);
+    }
+  }
+  return slim;
+}
+
+/** Prefer change-points; repair flat init-only traces with final count anchors. */
+function gaussianSeriesPoints(r) {
+  const trace = Array.isArray(r.trace) ? r.trace : [];
+  const raw = trace
+    .filter((t) => t.step != null && t.num_gaussians != null)
+    .map((t) => ({ x: Number(t.step), y: Number(t.num_gaussians) }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .sort((a, b) => a.x - b.x);
+  const finalGs = r.num_gaussians != null ? Number(r.num_gaussians) : null;
+  const uniq = [...new Set(raw.map((p) => p.y))];
+  const span = uniq.length ? Math.max(...uniq) - Math.min(...uniq) : 0;
+  const healthy = uniq.length >= 3 || (uniq.length === 2 && span / Math.max(...uniq) > 0.05);
+
+  let pts = raw;
+  if (!healthy) {
+    const init = raw.length ? raw[0].y : null;
+    const x0 = raw.length ? raw[0].x : 0;
+    const x1 = raw.length ? raw[raw.length - 1].x : Number(r.iters) || x0;
+    if (init != null && finalGs != null && init !== finalGs && x1 > x0) {
+      pts = [
+        { x: x0, y: init },
+        { x: x1, y: finalGs },
+      ];
+    } else if (finalGs != null && Number.isFinite(finalGs)) {
+      pts = [
+        { x: x0 || 0, y: finalGs },
+        { x: x1 || Number(r.iters) || 1, y: finalGs },
+      ];
+    }
+  }
+
+  // Keep first, last, and every value change — drops thousands of flat samples.
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (i === 0 || i === pts.length - 1 || pts[i].y !== pts[i - 1].y) {
+      out.push(pts[i]);
+    }
+  }
+  return out;
 }
 
 function fmt(v, digits = 2) {
@@ -665,88 +883,260 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
-const SERIES_COLORS = ["#3d8bfd", "#3fb950", "#d29922", "#f85149", "#a371f7", "#39c5cf"];
+const SERIES_COLORS = [
+  "#3d8bfd",
+  "#3fb950",
+  "#d29922",
+  "#f85149",
+  "#a371f7",
+  "#39c5cf",
+  "#f778ba",
+  "#e3b341",
+];
 
-function multiLineChart(title, seriesList, { onPointClick } = {}) {
+/** @type {HTMLElement|null} */
+let chartLightbox = null;
+/** @type {HTMLElement|null} */
+let chartLightboxBody = null;
+/** @type {((ev: KeyboardEvent) => void)|null} */
+let chartLightboxKeyHandler = null;
+
+function ensureChartLightbox() {
+  if (chartLightbox && chartLightboxBody) return;
+  chartLightbox = document.getElementById("chart-lightbox");
+  chartLightboxBody = document.getElementById("chart-lightbox-body");
+  const closeBtn = document.getElementById("chart-lightbox-close");
+  if (!chartLightbox || !chartLightboxBody) return;
+  closeBtn?.addEventListener("click", closeChartLightbox);
+  chartLightbox.addEventListener("click", (ev) => {
+    if (ev.target === chartLightbox) closeChartLightbox();
+  });
+}
+
+function closeChartLightbox() {
+  if (!chartLightbox) return;
+  chartLightbox.classList.remove("open");
+  chartLightbox.setAttribute("aria-hidden", "true");
+  if (chartLightboxBody) chartLightboxBody.innerHTML = "";
+  if (chartLightboxKeyHandler) {
+    window.removeEventListener("keydown", chartLightboxKeyHandler);
+    chartLightboxKeyHandler = null;
+  }
+}
+
+function openChartLightbox(title, seriesList, { onPointClick, visible, xLabel } = {}) {
+  ensureChartLightbox();
+  if (!chartLightbox || !chartLightboxBody) return;
+  chartLightboxBody.innerHTML = "";
+  const large = multiLineChart(title, seriesList, {
+    onPointClick,
+    width: 1000,
+    height: 540,
+    fontSize: 12,
+    maximized: true,
+    initialVisible: visible,
+    xLabel,
+  });
+  chartLightboxBody.appendChild(large);
+  chartLightbox.classList.add("open");
+  chartLightbox.setAttribute("aria-hidden", "false");
+  chartLightboxKeyHandler = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeChartLightbox();
+    }
+  };
+  window.addEventListener("keydown", chartLightboxKeyHandler);
+}
+
+function multiLineChart(
+  title,
+  seriesList,
+  {
+    onPointClick,
+    width = 360,
+    height = 200,
+    fontSize = 10,
+    maximized = false,
+    initialVisible = null,
+    xLabel = "iteration / step",
+  } = {},
+) {
   const wrap = document.createElement("div");
   wrap.className = "hq-chart";
+
+  const head = document.createElement("div");
+  head.className = "hq-chart-head";
   const h = document.createElement("h4");
   h.textContent = title;
-  wrap.appendChild(h);
-  const w = 360;
-  const height = 180;
-  const padL = 48;
-  const padR = 12;
-  const padT = 14;
-  const padB = 36;
-  const allX = seriesList.flatMap((s) => s.points.map((p) => p.x));
-  const allY = seriesList.flatMap((s) => s.points.map((p) => p.y));
-  const xmin = Math.min(...allX);
-  const xmax = Math.max(...allX);
-  let ymin = Math.min(...allY);
-  let ymax = Math.max(...allY);
-  if (ymin === ymax) {
-    ymin -= 1;
-    ymax += 1;
-  }
-  const xscale = (x) => padL + ((x - xmin) / (xmax - xmin || 1)) * (w - padL - padR);
-  const yscale = (y) => height - padB - ((y - ymin) / (ymax - ymin || 1)) * (height - padT - padB);
-  const xticks = niceTicks(xmin, xmax, 4);
-  const yticks = niceTicks(ymin, ymax, 4);
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", `0 0 ${w} ${height}`);
-  svg.setAttribute("width", "100%");
-  svg.setAttribute("height", String(height));
-  let grid = "";
-  grid += `<line x1="${padL}" y1="${height - padB}" x2="${w - padR}" y2="${height - padB}" stroke="#2a3140"/>`;
-  grid += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${height - padB}" stroke="#2a3140"/>`;
-  for (const x of xticks) {
-    const px = xscale(x);
-    grid += `<line x1="${px}" y1="${padT}" x2="${px}" y2="${height - padB}" stroke="#2a314033"/>`;
-    grid += `<text x="${px}" y="${height - 10}" font-size="10" fill="#8b949e" text-anchor="middle">${fmtTick(x)}</text>`;
-  }
-  for (const y of yticks) {
-    const py = yscale(y);
-    grid += `<line x1="${padL}" y1="${py}" x2="${w - padR}" y2="${py}" stroke="#2a314033"/>`;
-    grid += `<text x="${padL - 6}" y="${py + 3}" font-size="10" fill="#8b949e" text-anchor="end">${fmtTick(y)}</text>`;
-  }
-  grid += `<text x="${(padL + w - padR) / 2}" y="${height - 1}" font-size="10" fill="#8b949e" text-anchor="middle">iteration / step</text>`;
-  svg.innerHTML = grid;
-  seriesList.forEach((s, si) => {
-    const color = SERIES_COLORS[si % SERIES_COLORS.length];
-    let d = "";
-    s.points.forEach((p, i) => {
-      d += `${i ? "L" : "M"}${xscale(p.x)},${yscale(p.y)} `;
+  head.appendChild(h);
+  if (!maximized) {
+    const maxBtn = document.createElement("button");
+    maxBtn.type = "button";
+    maxBtn.className = "hq-chart-max";
+    maxBtn.textContent = "Maximize";
+    maxBtn.title = "Maximize chart";
+    maxBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openChartLightbox(title, seriesList, {
+        onPointClick,
+        visible: [...visible],
+        xLabel,
+      });
     });
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", d);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", color);
-    path.setAttribute("stroke-width", "2");
-    svg.appendChild(path);
-    for (const p of s.points) {
-      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-      c.setAttribute("cx", String(xscale(p.x)));
-      c.setAttribute("cy", String(yscale(p.y)));
-      c.setAttribute("r", "3.5");
-      c.setAttribute("fill", color);
-      c.setAttribute("stroke", "#0e1116");
-      c.setAttribute("stroke-width", "1");
-      if (onPointClick) {
-        c.style.cursor = "pointer";
-        c.addEventListener("click", () => onPointClick(Number(p.x)));
+    head.appendChild(maxBtn);
+  }
+  wrap.appendChild(head);
+
+  /** @type {boolean[]} */
+  const visible = seriesList.map((_, i) =>
+    Array.isArray(initialVisible) && initialVisible[i] != null ? Boolean(initialVisible[i]) : true,
+  );
+
+  const legend = document.createElement("div");
+  legend.className = "hq-chart-legend";
+  const legendBtns = seriesList.map((s, si) => {
+    const color = SERIES_COLORS[si % SERIES_COLORS.length];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hq-leg";
+    btn.style.color = color;
+    btn.title = "Click to show/hide. Ctrl/Cmd+click = only this series.";
+    btn.innerHTML = `<span class="swatch" style="background:${color}"></span>${escapeHtml(s.label)}`;
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      if (ev.metaKey || ev.ctrlKey) {
+        const only = visible.every((v, i) => (i === si ? v : !v));
+        for (let i = 0; i < visible.length; i++) visible[i] = only ? true : i === si;
+      } else {
+        visible[si] = !visible[si];
+        if (!visible.some(Boolean)) visible[si] = true;
       }
-      svg.appendChild(c);
-    }
+      syncLegend();
+      draw();
+    });
+    legend.appendChild(btn);
+    return btn;
   });
-  wrap.appendChild(svg);
-  const legend = seriesList
-    .map((s, si) => {
+  wrap.appendChild(legend);
+
+  const emptyEl = document.createElement("p");
+  emptyEl.className = "hq-chart-empty";
+  wrap.appendChild(emptyEl);
+
+  const plot = document.createElement("div");
+  plot.className = "hq-chart-plot";
+  wrap.appendChild(plot);
+
+  function syncLegend() {
+    legendBtns.forEach((btn, i) => {
+      btn.classList.toggle("off", !visible[i]);
+      btn.setAttribute("aria-pressed", visible[i] ? "true" : "false");
+    });
+  }
+
+  function draw() {
+    const active = seriesList.filter((_, i) => visible[i]);
+    plot.innerHTML = "";
+    if (!active.length) {
+      emptyEl.textContent = "No series selected.";
+      return;
+    }
+    emptyEl.textContent = "";
+
+    const w = width;
+    const padL = maximized ? 64 : 52;
+    const padR = maximized ? 20 : 14;
+    const padT = maximized ? 16 : 12;
+    const padB = maximized ? 48 : 40;
+    const allX = active.flatMap((s) => s.points.map((p) => p.x));
+    const allY = active.flatMap((s) => s.points.map((p) => p.y));
+    const xmin = Math.min(...allX);
+    const xmax = Math.max(...allX);
+    let ymin = Math.min(...allY);
+    let ymax = Math.max(...allY);
+    if (ymin === ymax) {
+      ymin -= 1;
+      ymax += 1;
+    }
+    // Small padding so lines do not sit on the frame.
+    const yPad = (ymax - ymin) * 0.06 || 0.05;
+    ymin -= yPad;
+    ymax += yPad;
+
+    const xscale = (x) => padL + ((x - xmin) / (xmax - xmin || 1)) * (w - padL - padR);
+    const yscale = (y) => height - padB - ((y - ymin) / (ymax - ymin || 1)) * (height - padT - padB);
+    const tickCount = maximized ? 5 : 4;
+    const xticks = spacedTicks(
+      niceTicks(xmin, xmax, tickCount),
+      (v) => xscale(v),
+      maximized ? 70 : 52,
+    );
+    const yticks = spacedTicks(
+      niceTicks(ymin, ymax, tickCount),
+      (v) => yscale(v),
+      maximized ? 36 : 28,
+    );
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", `0 0 ${w} ${height}`);
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svg.setAttribute("aria-label", title);
+
+    let grid = "";
+    grid += `<line x1="${padL}" y1="${height - padB}" x2="${w - padR}" y2="${height - padB}" stroke="#2a3140"/>`;
+    grid += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${height - padB}" stroke="#2a3140"/>`;
+    for (const x of xticks) {
+      const px = xscale(x);
+      grid += `<line x1="${px}" y1="${padT}" x2="${px}" y2="${height - padB}" stroke="#2a314033"/>`;
+      grid += `<text x="${px}" y="${height - padB + 16}" font-size="${fontSize}" fill="#8b949e" text-anchor="middle">${fmtTick(x)}</text>`;
+    }
+    for (const y of yticks) {
+      const py = yscale(y);
+      grid += `<line x1="${padL}" y1="${py}" x2="${w - padR}" y2="${py}" stroke="#2a314033"/>`;
+      grid += `<text x="${padL - 8}" y="${py + 3}" font-size="${fontSize}" fill="#8b949e" text-anchor="end">${fmtTick(y)}</text>`;
+    }
+    grid += `<text x="${(padL + w - padR) / 2}" y="${height - 6}" font-size="${fontSize}" fill="#8b949e" text-anchor="middle">${escapeHtml(xLabel)}</text>`;
+    svg.innerHTML = grid;
+
+    seriesList.forEach((s, si) => {
+      if (!visible[si]) return;
       const color = SERIES_COLORS[si % SERIES_COLORS.length];
-      return `<span style="color:${color};margin-right:8px">${escapeHtml(s.label)}</span>`;
-    })
-    .join("");
-  wrap.insertAdjacentHTML("beforeend", `<div class="muted" style="font-size:11px">${legend}</div>`);
+      let d = "";
+      s.points.forEach((p, i) => {
+        d += `${i ? "L" : "M"}${xscale(p.x)},${yscale(p.y)} `;
+      });
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", d);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", color);
+      path.setAttribute("stroke-width", maximized ? "2.5" : "2");
+      path.setAttribute("stroke-linejoin", "round");
+      path.setAttribute("stroke-linecap", "round");
+      svg.appendChild(path);
+      for (const p of s.points) {
+        const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        c.setAttribute("cx", String(xscale(p.x)));
+        c.setAttribute("cy", String(yscale(p.y)));
+        c.setAttribute("r", maximized ? "4.5" : "3");
+        c.setAttribute("fill", color);
+        c.setAttribute("stroke", "#0e1116");
+        c.setAttribute("stroke-width", "1");
+        if (onPointClick) {
+          c.style.cursor = "pointer";
+          const scrubAt = p.iter != null ? Number(p.iter) : Number(p.x);
+          c.addEventListener("click", () => onPointClick(scrubAt));
+        }
+        svg.appendChild(c);
+      }
+    });
+    plot.appendChild(svg);
+  }
+
+  syncLegend();
+  draw();
   return wrap;
 }
 
@@ -767,11 +1157,32 @@ function niceTicks(min, max, count) {
   return ticks;
 }
 
+/** Drop ticks that sit too close in screen space. Always keep first and last. */
+function spacedTicks(ticks, scale, minGap) {
+  if (ticks.length <= 2) return ticks;
+  const out = [ticks[0]];
+  let last = scale(ticks[0]);
+  for (let i = 1; i < ticks.length - 1; i++) {
+    const px = scale(ticks[i]);
+    if (Math.abs(px - last) < minGap) continue;
+    out.push(ticks[i]);
+    last = px;
+  }
+  const end = ticks[ticks.length - 1];
+  const endPx = scale(end);
+  if (Math.abs(endPx - last) < minGap && out.length > 1) out.pop();
+  out.push(end);
+  return out;
+}
+
 function fmtTick(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return "—";
-  if (Math.abs(n) >= 1000) return n.toFixed(0);
-  if (Math.abs(n) >= 10) return n.toFixed(1);
-  if (Math.abs(n) >= 1) return n.toFixed(2);
+  const a = Math.abs(n);
+  if (a >= 1e6) return `${(n / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M`;
+  if (a >= 1000) return `${(n / 1000).toFixed(a >= 10000 ? 0 : 1)}k`;
+  if (a >= 100) return n.toFixed(0);
+  if (a >= 10) return n.toFixed(1);
+  if (a >= 1) return n.toFixed(2);
   return n.toFixed(3);
 }

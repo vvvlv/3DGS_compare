@@ -1,23 +1,29 @@
 import * as THREE from "three";
-import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
-import { initHQ } from "./hq.js";
+import { SparkRenderer, SplatMesh, dyno } from "@sparkjsdev/spark";
+import { initHQ } from "./hq.js?v=psnr-time-1";
 
 const viewerModeSelect = document.getElementById("viewer-mode");
 const experimentLabel = document.getElementById("experiment-label");
 const experimentSelect = document.getElementById("experiment");
+const catalogSearchLabel = document.getElementById("catalog-search-label");
+const catalogSearchInput = document.getElementById("catalog-search");
 const layoutLabel = document.getElementById("layout-label");
 const modeSelect = document.getElementById("mode");
 const leftSelect = document.getElementById("left-method");
 const tcSelect = document.getElementById("tc-method");
+const tdSelect = document.getElementById("td-method");
 const rightSelect = document.getElementById("right-method");
 const blSelect = document.getElementById("bl-method");
 const bcSelect = document.getElementById("bc-method");
+const bdSelect = document.getElementById("bd-method");
 const brSelect = document.getElementById("br-method");
 const leftLabel = document.getElementById("left-label");
 const tcLabel = document.getElementById("tc-label");
+const tdLabel = document.getElementById("td-label");
 const rightLabel = document.getElementById("right-label");
 const blLabel = document.getElementById("bl-label");
 const bcLabel = document.getElementById("bc-label");
+const bdLabel = document.getElementById("bd-label");
 const brLabel = document.getElementById("br-label");
 const loadPlyInput = document.getElementById("load-ply-input");
 const resetBtn = document.getElementById("reset-cam");
@@ -29,12 +35,18 @@ const hintEl = document.querySelector("#toolbar .hint");
 const stagesEl = document.getElementById("stages");
 const stageLeft = document.getElementById("stage-left");
 const stageTc = document.getElementById("stage-tc");
+const stageTd = document.getElementById("stage-td");
 const stageRight = document.getElementById("stage-right");
 const stageBl = document.getElementById("stage-bl");
 const stageBc = document.getElementById("stage-bc");
+const stageBd = document.getElementById("stage-bd");
 const stageBr = document.getElementById("stage-br");
 
 const SETTINGS_KEY = "gs-compare-controls-v3";
+const POINT_SIZE_MIN = 0.25;
+const POINT_SIZE_MAX = 1024;
+const POINT_SIZE_SLIDER_MAX = 1000;
+
 const DEFAULT_SETTINGS = {
   lookSensitivity: 0.002,
   moveScale: 1.0,
@@ -42,19 +54,66 @@ const DEFAULT_SETTINGS = {
   fineMultiplier: 0.2,
   rollSpeed: 1.8,
   fineLookMultiplier: 0.35,
+  pointSize: 1,
 };
+
+/** Multiplies Gaussian radii. Shared by every loaded mesh. */
+const pointSizeUniform = dyno.dynoFloat(1, "pointSize");
 
 /** @type {typeof DEFAULT_SETTINGS} */
 let settings = loadSettings();
 
+function clampPointSize(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_SETTINGS.pointSize;
+  return Math.min(POINT_SIZE_MAX, Math.max(POINT_SIZE_MIN, n));
+}
+
+/** Log slider so 1× sits near the left and point clouds can go much larger. */
+function pointSizeFromSlider(t) {
+  const u = Number(t) / POINT_SIZE_SLIDER_MAX;
+  return POINT_SIZE_MIN * Math.pow(POINT_SIZE_MAX / POINT_SIZE_MIN, u);
+}
+
+function sliderFromPointSize(value) {
+  const v = clampPointSize(value);
+  const u = Math.log(v / POINT_SIZE_MIN) / Math.log(POINT_SIZE_MAX / POINT_SIZE_MIN);
+  return String(Math.round(u * POINT_SIZE_SLIDER_MAX));
+}
+
+function formatPointSize(value) {
+  const v = clampPointSize(value);
+  if (v >= 100) return `${Math.round(v)}×`;
+  if (v >= 10) return `${v.toFixed(1)}×`;
+  return `${v.toFixed(2)}×`;
+}
+
+function applyPointSize(value) {
+  settings.pointSize = clampPointSize(value);
+  pointSizeUniform.value = settings.pointSize;
+  // Spark bakes scales into the render texture. Bump the version so it rebakes.
+  for (const panel of allPanels()) {
+    panel?.splat?.updateVersion?.();
+  }
+}
+
 function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const merged = raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : { ...DEFAULT_SETTINGS };
+    merged.pointSize = clampPointSize(merged.pointSize);
+    return merged;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
+}
+
+/** Object-space radius multiplier. Does not move splat centers. */
+function makePointSizeModifier() {
+  return dyno.dynoBlock({ gsplat: dyno.Gsplat }, { gsplat: dyno.Gsplat }, ({ gsplat }) => {
+    const scales = dyno.mul(dyno.splitGsplat(gsplat).outputs.scales, pointSizeUniform);
+    return { gsplat: dyno.combineGsplat({ gsplat, scales }).outputs.gsplat };
+  });
 }
 
 function saveSettings() {
@@ -72,6 +131,12 @@ let methodById = new Map();
 /** @type {Experiment[]} */
 let experiments = [];
 let experimentById = new Map();
+/** @type {string} */
+let catalogFilterQuery = "";
+/** @type {string|null} */
+let preferredExperimentId = null;
+/** Snapshot of custom-mode selections so filter rebuilds keep them. */
+let lastManifestDefaults = null;
 /** @type {"custom"|"experiment"} */
 let viewerMode = "custom";
 /** @type {string|null} */
@@ -99,15 +164,40 @@ let left;
 /** @type {Panel} */
 let tc;
 /** @type {Panel} */
+let td;
+/** @type {Panel} */
 let right;
 /** @type {Panel} */
 let bl;
 /** @type {Panel} */
 let bc;
 /** @type {Panel} */
+let bd;
+/** @type {Panel} */
 let br;
-/** @type {"single"|"dual"|"triple"|"quad"|"hex"} */
+/** @type {"single"|"dual"|"triple"|"quad"|"hex"|"oct"} */
 let layout = "dual";
+
+function allPanels() {
+  return [left, tc, td, right, bl, bc, bd, br].filter(Boolean);
+}
+
+function allStages() {
+  return [stageLeft, stageTc, stageTd, stageRight, stageBl, stageBc, stageBd, stageBr].filter(
+    Boolean,
+  );
+}
+
+function selectForPanel(panel) {
+  if (panel === tc) return tcSelect;
+  if (panel === td) return tdSelect;
+  if (panel === right) return rightSelect;
+  if (panel === bl) return blSelect;
+  if (panel === bc) return bcSelect;
+  if (panel === bd) return bdSelect;
+  if (panel === br) return brSelect;
+  return leftSelect;
+}
 
 /** One GL context + one camera — scissor each panel. Guarantees pose sync. */
 /** @type {THREE.WebGLRenderer} */
@@ -643,7 +733,8 @@ function panelSlotsForLayout(lay) {
   if (lay === "dual") return [left, right].filter(Boolean);
   if (lay === "triple") return [left, tc, right].filter(Boolean);
   if (lay === "quad") return [left, right, bl, br].filter(Boolean);
-  return [left, tc, right, bl, bc, br].filter(Boolean);
+  if (lay === "hex") return [left, tc, right, bl, bc, br].filter(Boolean);
+  return [left, tc, td, right, bl, bc, bd, br].filter(Boolean);
 }
 
 function layoutForCount(n) {
@@ -651,7 +742,8 @@ function layoutForCount(n) {
   if (n === 2) return "dual";
   if (n === 3) return "triple";
   if (n <= 4) return "quad";
-  return "hex";
+  if (n <= 6) return "hex";
+  return "oct";
 }
 
 /** When set (experiment mode), only the first N slots of the layout are shown. */
@@ -717,6 +809,23 @@ async function loadMethod(panel, methodId, { fitCamera = false, isReference = fa
     return;
   }
 
+  // Placeholder slot (e.g. night-queue AbsGrad / MCMC not trained yet,
+  // or metrics_incomplete with no final PLY — use Rendered previews).
+  if (
+    method.status === "empty" ||
+    method.status === "pending" ||
+    (!method.fileBytes && !method.url)
+  ) {
+    updateOverlay(
+      panel,
+      method,
+      method.notes || "No PLY to show. Try Training Explorer → Rendered.",
+      false,
+    );
+    if (fitCamera) placeCameraForScene(true);
+    return;
+  }
+
   try {
     /** @type {ConstructorParameters<typeof SplatMesh>[0]} */
     const splatOpts = {
@@ -740,6 +849,7 @@ async function loadMethod(panel, methodId, { fitCamera = false, isReference = fa
     } else {
       splatOpts.url = method.url;
     }
+    splatOpts.objectModifiers = [makePointSizeModifier()];
     const splat = new SplatMesh(splatOpts);
     panel.scene.add(splat);
     panel.splat = splat;
@@ -785,35 +895,48 @@ async function loadMethod(panel, methodId, { fitCamera = false, isReference = fa
   } catch (err) {
     if (token.signal.aborted) return;
     console.error(err);
-    updateOverlay(panel, method, `Failed: ${err.message || err}`, true);
+    const msg = String(err?.message || err);
+    const missing =
+      /404|not found|failed to fetch|networkerror/i.test(msg) ||
+      (method.url && msg.toLowerCase().includes(String(method.url).toLowerCase()));
+    updateOverlay(
+      panel,
+      method,
+      missing
+        ? "PLY missing on disk. Use Training Explorer → Rendered for previews."
+        : `Failed: ${msg}`,
+      true,
+    );
   }
 }
 
 /**
- * @param {"single"|"dual"|"triple"|"quad"|"hex"} next
+ * @param {"single"|"dual"|"triple"|"quad"|"hex"|"oct"} next
  * @param {{ limit?: number|null }} [opts] limit = show only first N slots (experiment)
  */
 function setMode(next, { limit = null } = {}) {
   layout =
-    next === "hex"
-      ? "hex"
-      : next === "quad"
-        ? "quad"
-        : next === "triple"
-          ? "triple"
-          : next === "dual"
-            ? "dual"
-            : "single";
+    next === "oct"
+      ? "oct"
+      : next === "hex"
+        ? "hex"
+        : next === "quad"
+          ? "quad"
+          : next === "triple"
+            ? "triple"
+            : next === "dual"
+              ? "dual"
+              : "single";
   panelLimit = limit;
   stagesEl?.classList.toggle("quad", layout === "quad");
   stagesEl?.classList.toggle("triple", layout === "triple");
   stagesEl?.classList.toggle("hex", layout === "hex");
+  stagesEl?.classList.toggle("oct", layout === "oct");
 
   const slots = panelSlotsForLayout(layout);
   const n = panelLimit != null ? Math.min(panelLimit, slots.length) : slots.length;
   const visible = new Set(slots.slice(0, n).map((p) => p.stage));
-  for (const stage of [stageLeft, stageTc, stageRight, stageBl, stageBc, stageBr]) {
-    if (!stage) continue;
+  for (const stage of allStages()) {
     stage.classList.toggle("hidden", !visible.has(stage));
   }
 
@@ -827,43 +950,61 @@ function syncToolbarVisibility() {
   if (experimentLabel) {
     experimentLabel.style.display = isExp && experiments.length ? "" : "none";
   }
+  if (catalogSearchLabel) {
+    catalogSearchLabel.style.display = "";
+  }
+  if (catalogSearchInput) {
+    catalogSearchInput.placeholder = isExp
+      ? "Filter experiments…"
+      : "Filter runs…";
+  }
   if (modeSelect) modeSelect.disabled = isExp;
 
+  const multi = layout === "hex" || layout === "oct" || layout === "quad" || layout === "triple";
   const leftName = leftLabel?.querySelector(".sel-name");
   const rightName = rightLabel?.querySelector(".sel-name");
   const tcName = tcLabel?.querySelector(".sel-name");
+  const tdName = tdLabel?.querySelector(".sel-name");
   if (leftName) {
-    leftName.textContent =
-      layout === "hex" || layout === "quad" || layout === "triple"
-        ? "L"
-        : layout === "single"
-          ? "Model"
-          : "Left";
+    leftName.textContent = multi ? "L" : layout === "single" ? "Model" : "Left";
   }
   if (tcName) {
     tcName.textContent = layout === "triple" ? "C" : "TC";
   }
+  if (tdName) tdName.textContent = "TD";
   if (rightName) {
-    rightName.textContent =
-      layout === "hex" || layout === "quad" || layout === "triple" ? "R" : "Right";
+    rightName.textContent = multi ? "R" : "Right";
   }
 
+  const customLabels = [
+    leftLabel,
+    tcLabel,
+    tdLabel,
+    rightLabel,
+    blLabel,
+    bcLabel,
+    bdLabel,
+    brLabel,
+  ];
   if (isExp) {
-    for (const el of [leftLabel, tcLabel, rightLabel, blLabel, bcLabel, brLabel]) {
+    for (const el of customLabels) {
       if (el) el.style.display = "none";
     }
     return;
   }
 
   const showRight = layout !== "single";
-  const showTripleCenter = layout === "triple" || layout === "hex";
-  const showQuadExtras = layout === "quad" || layout === "hex";
-  const showHexExtras = layout === "hex";
+  const showTripleCenter = layout === "triple" || layout === "hex" || layout === "oct";
+  const showQuadExtras = layout === "quad" || layout === "hex" || layout === "oct";
+  const showHexExtras = layout === "hex" || layout === "oct";
+  const showOctExtras = layout === "oct";
   if (leftLabel) leftLabel.style.display = "";
   if (rightLabel) rightLabel.style.display = showRight ? "" : "none";
   if (tcLabel) tcLabel.style.display = showTripleCenter ? "" : "none";
+  if (tdLabel) tdLabel.style.display = showOctExtras ? "" : "none";
   if (blLabel) blLabel.style.display = showQuadExtras ? "" : "none";
   if (bcLabel) bcLabel.style.display = showHexExtras ? "" : "none";
+  if (bdLabel) bdLabel.style.display = showOctExtras ? "" : "none";
   if (brLabel) brLabel.style.display = showQuadExtras ? "" : "none";
 }
 
@@ -924,10 +1065,65 @@ function buildExperiments(methodsList, manifestExperiments) {
   }));
 }
 
+/** Normalize a filter string for case-insensitive substring match. */
+function normalizeFilterQuery(q) {
+  return String(q || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+/**
+ * True when haystack matches every whitespace-separated token in query.
+ * @param {string} haystack
+ * @param {string} queryNorm
+ */
+function matchesFilterTokens(haystack, queryNorm) {
+  if (!queryNorm) return true;
+  const hay = String(haystack || "").toLowerCase();
+  return queryNorm.split(" ").every((tok) => tok && hay.includes(tok));
+}
+
+/** @param {Experiment} exp @param {string} queryNorm */
+function experimentMatchesFilter(exp, queryNorm) {
+  if (!queryNorm) return true;
+  const hay = [
+    exp.id,
+    exp.label,
+    exp.campaign,
+    exp.description,
+    ...(exp.methodIds || []),
+  ].join(" ");
+  return matchesFilterTokens(hay, queryNorm);
+}
+
+/** @param {Method} m @param {string} queryNorm */
+function methodMatchesFilter(m, queryNorm) {
+  if (!queryNorm) return true;
+  const hay = [
+    m.id,
+    m.label,
+    m.experiment,
+    m.notes,
+    m.campaign,
+  ].join(" ");
+  return matchesFilterTokens(hay, queryNorm);
+}
+
 function populateExperimentSelect(preferredId) {
   if (!experimentSelect) return;
+  if (preferredId) preferredExperimentId = preferredId;
+  const keepId =
+    preferredId ||
+    activeExperimentId ||
+    experimentSelect.value ||
+    preferredExperimentId ||
+    null;
+  const queryNorm = normalizeFilterQuery(catalogFilterQuery);
   experimentSelect.innerHTML = "";
   const groupOrder = [
+    ["favorites", "Favorites"],
+    ["demo", "Demo"],
     ["smoke", "Smoke"],
     ["matched", "Similar setup"],
     ["best", "Best under 6GB"],
@@ -935,31 +1131,54 @@ function populateExperimentSelect(preferredId) {
     ["legacy", "Legacy"],
   ];
   const byCamp = new Map(groupOrder.map(([id]) => [id, []]));
+  let visibleCount = 0;
   for (const exp of experiments) {
+    if (!experimentMatchesFilter(exp, queryNorm)) continue;
     const camp = byCamp.has(exp.campaign) ? exp.campaign : "legacy";
     byCamp.get(camp).push(exp);
+    visibleCount += 1;
   }
+  // Use disabled separator options, not only <optgroup>.
+  // Linux Chromium/GTK often omits optgroup labels in the native popup.
   for (const [campId, campLabel] of groupOrder) {
     const list = byCamp.get(campId) || [];
     if (!list.length) continue;
+    const sep = document.createElement("option");
+    sep.disabled = true;
+    sep.textContent = `── ${campLabel} ──`;
+    experimentSelect.appendChild(sep);
     const og = document.createElement("optgroup");
     og.label = campLabel;
     for (const exp of list) {
       const opt = document.createElement("option");
       opt.value = exp.id;
-      const base = `${exp.label} (${exp.methodIds.length})`;
+      const star = campId === "favorites" ? "★ " : "";
+      const base = `${star}${exp.label} (${exp.methodIds.length})`;
       opt.dataset.baseLabel = base;
       opt.textContent = base;
       og.appendChild(opt);
     }
     experimentSelect.appendChild(og);
   }
+  if (!visibleCount && queryNorm) {
+    const empty = document.createElement("option");
+    empty.disabled = true;
+    empty.textContent = `No experiments match “${catalogFilterQuery.trim()}”`;
+    experimentSelect.appendChild(empty);
+  }
+  const firstVisible = experiments.find((e) => experimentMatchesFilter(e, queryNorm));
   const pick =
-    (preferredId && experimentById.has(preferredId) && preferredId) ||
-    experiments[0]?.id ||
+    (keepId &&
+      experimentById.has(keepId) &&
+      experimentMatchesFilter(experimentById.get(keepId), queryNorm) &&
+      keepId) ||
+    firstVisible?.id ||
     "";
   if (pick) experimentSelect.value = pick;
-  activeExperimentId = pick || null;
+  // Do not overwrite activeExperimentId on filter-only rebuilds unless empty.
+  if (pick && (!activeExperimentId || !experimentById.has(activeExperimentId))) {
+    activeExperimentId = pick;
+  }
 
   if (viewerModeSelect) {
     const expOpt = viewerModeSelect.querySelector('option[value="experiment"]');
@@ -987,6 +1206,7 @@ function applyLiveExperimentBadges(job, meta = {}) {
     }
   }
   for (const opt of experimentSelect.querySelectorAll("option")) {
+    if (opt.disabled || !opt.value) continue;
     const base = opt.dataset.baseLabel || opt.textContent;
     opt.dataset.baseLabel = base;
     opt.textContent =
@@ -995,7 +1215,16 @@ function applyLiveExperimentBadges(job, meta = {}) {
 }
 
 function methodSelects() {
-  return [leftSelect, tcSelect, rightSelect, blSelect, bcSelect, brSelect].filter(Boolean);
+  return [
+    leftSelect,
+    tcSelect,
+    tdSelect,
+    rightSelect,
+    blSelect,
+    bcSelect,
+    bdSelect,
+    brSelect,
+  ].filter(Boolean);
 }
 
 function methodOptionLabel(method) {
@@ -1067,8 +1296,19 @@ async function loadLocalPlyFile(file) {
   realignLoadedPanels();
 }
 
-function populateSelects(manifest) {
+function populateSelects(manifest, { preserveSelection = false } = {}) {
+  if (manifest) lastManifestDefaults = manifest;
+  const source = manifest || lastManifestDefaults || {};
   const selects = methodSelects();
+  const queryNorm = normalizeFilterQuery(catalogFilterQuery);
+  /** @type {Map<string, string>} */
+  const prevBySelect = new Map();
+  if (preserveSelection) {
+    for (const sel of selects) {
+      if (sel?.value) prevBySelect.set(sel, sel.value);
+    }
+  }
+
   const byExp = new Map();
   for (const m of methods) {
     const eid = experimentIdForMethod(m) || "other";
@@ -1076,44 +1316,72 @@ function populateSelects(manifest) {
     byExp.get(eid).push(m);
   }
   for (const sel of selects) {
+    const keepId = prevBySelect.get(sel) || sel.value || "";
+    const keepMethod = keepId ? methodById.get(keepId) : null;
     sel.innerHTML = "";
+    let visibleCount = 0;
     for (const [eid, list] of byExp) {
+      const matched = list.filter(
+        (m) => methodMatchesFilter(m, queryNorm) || m.id === keepId,
+      );
+      if (!matched.length) continue;
       const og = document.createElement("optgroup");
       og.label = eid;
-      for (const m of list) {
+      for (const m of matched) {
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = methodOptionLabel(m);
+        if (queryNorm && !methodMatchesFilter(m, queryNorm) && m.id === keepId) {
+          opt.textContent = `${opt.textContent} (current)`;
+        }
         og.appendChild(opt);
+        visibleCount += 1;
       }
       sel.appendChild(og);
     }
+    if (!visibleCount && queryNorm) {
+      const empty = document.createElement("option");
+      empty.disabled = true;
+      empty.value = "";
+      empty.textContent = `No runs match “${catalogFilterQuery.trim()}”`;
+      sel.appendChild(empty);
+    } else if (keepMethod && methodById.has(keepId)) {
+      sel.value = keepId;
+    }
   }
+
+  if (preserveSelection) return;
+
   const pick = (id, fallbackIndex) =>
     methodById.has(id) ? id : methods[fallbackIndex]?.id || methods[0]?.id;
 
-  leftSelect.value = pick(manifest.default_left, 0);
-  rightSelect.value = pick(manifest.default_right, 1);
-  if (blSelect) blSelect.value = pick(manifest.default_bl, 2);
-  if (brSelect) brSelect.value = pick(manifest.default_br, 3);
-  if (tcSelect) tcSelect.value = pick(manifest.default_tc, 4);
-  if (bcSelect) bcSelect.value = pick(manifest.default_bc, 5);
+  leftSelect.value = pick(source.default_left, 0);
+  rightSelect.value = pick(source.default_right, 1);
+  if (blSelect) blSelect.value = pick(source.default_bl, 2);
+  if (brSelect) brSelect.value = pick(source.default_br, 3);
+  if (tcSelect) tcSelect.value = pick(source.default_tc, 4);
+  if (bcSelect) bcSelect.value = pick(source.default_bc, 5);
+  if (tdSelect) tdSelect.value = pick(source.default_td, 6);
+  if (bdSelect) bdSelect.value = pick(source.default_bd, 7);
+}
+
+/** Rebuild experiment and/or run dropdowns from the current search box. */
+function applyCatalogFilter() {
+  catalogFilterQuery = catalogSearchInput?.value || "";
+  if (viewerMode === "experiment") {
+    populateExperimentSelect(activeExperimentId || preferredExperimentId);
+  } else {
+    populateSelects(null, { preserveSelection: true });
+  }
 }
 
 /** Keep custom selects in sync when experiment loads (for switching back). */
 function assignSelectsFromIds(ids) {
-  const sels = [leftSelect, tcSelect, rightSelect, blSelect, bcSelect, brSelect];
-  // Map experiment order onto layout slots: TL TC TR BL BC BR for hex, etc.
-  const slotSelects =
-    layout === "hex"
-      ? [leftSelect, tcSelect, rightSelect, blSelect, bcSelect, brSelect]
-      : layout === "quad"
-        ? [leftSelect, rightSelect, blSelect, brSelect]
-        : layout === "triple"
-          ? [leftSelect, tcSelect, rightSelect]
-          : layout === "dual"
-            ? [leftSelect, rightSelect]
-            : [leftSelect];
+  const sels = methodSelects();
+  // Map experiment order onto layout slots: TL→…→BR.
+  const slotSelects = panelSlotsForLayout(layout)
+    .map((panel) => selectForPanel(panel))
+    .filter(Boolean);
   for (let i = 0; i < slotSelects.length; i++) {
     const sel = slotSelects[i];
     if (sel && ids[i] && methodById.has(ids[i])) sel.value = ids[i];
@@ -1171,7 +1439,7 @@ async function loadExperiment(expId, { resetRef = true } = {}) {
   activeExperimentId = expId;
   if (experimentSelect) experimentSelect.value = expId;
 
-  const ids = exp.methodIds.slice(0, 6);
+  const ids = exp.methodIds.slice(0, 8);
   const lay = layoutForCount(ids.length);
   setMode(lay, { limit: ids.length });
   assignSelectsFromIds(ids);
@@ -1210,16 +1478,7 @@ async function reloadVisible({ resetRef = false } = {}) {
   await loadMethod(left, leftSelect.value, { fitCamera: true, isReference: true });
   const tasks = [];
   for (const panel of followerPanels()) {
-    const sel =
-      panel === tc
-        ? tcSelect
-        : panel === right
-          ? rightSelect
-          : panel === bl
-            ? blSelect
-            : panel === bc
-              ? bcSelect
-              : brSelect;
+    const sel = selectForPanel(panel);
     if (sel) tasks.push(loadMethod(panel, sel.value, { fitCamera: false, isReference: false }));
   }
   await Promise.all(tasks);
@@ -1230,6 +1489,7 @@ async function setViewerMode(mode) {
   viewerMode = mode === "experiment" && experiments.length ? "experiment" : "custom";
   if (viewerModeSelect) viewerModeSelect.value = viewerMode;
   syncToolbarVisibility();
+  applyCatalogFilter();
   if (viewerMode === "experiment") {
     const id = experimentSelect?.value || activeExperimentId || experiments[0]?.id;
     if (id) await loadExperiment(id, { resetRef: true });
@@ -1257,10 +1517,23 @@ function syncSettingsUI() {
     input.value = String(settings[f.key]);
     if (valEl) valEl.textContent = f.fmt(settings[f.key]);
   }
+  const pointInput = document.getElementById("set-point-size");
+  const pointVal = document.querySelector('.val[data-for="set-point-size"]');
+  if (pointInput) pointInput.value = sliderFromPointSize(settings.pointSize);
+  if (pointVal) pointVal.textContent = formatPointSize(settings.pointSize);
 }
 
 function setupSettingsUI() {
+  applyPointSize(settings.pointSize);
   syncSettingsUI();
+
+  const pointInput = document.getElementById("set-point-size");
+  pointInput?.addEventListener("input", () => {
+    applyPointSize(pointSizeFromSlider(pointInput.value));
+    const pointVal = document.querySelector('.val[data-for="set-point-size"]');
+    if (pointVal) pointVal.textContent = formatPointSize(settings.pointSize);
+    saveSettings();
+  });
 
   for (const f of SETTINGS_FIELDS) {
     const input = document.getElementById(f.id);
@@ -1283,6 +1556,7 @@ function setupSettingsUI() {
   settingsClose?.addEventListener("click", () => settingsPanel?.classList.remove("open"));
   settingsReset?.addEventListener("click", () => {
     settings = { ...DEFAULT_SETTINGS };
+    applyPointSize(settings.pointSize);
     saveSettings();
     syncSettingsUI();
   });
@@ -1450,9 +1724,11 @@ async function main() {
 
   left = createPanel(stageLeft);
   tc = createPanel(stageTc);
+  td = createPanel(stageTd);
   right = createPanel(stageRight);
   bl = createPanel(stageBl);
   bc = createPanel(stageBc);
+  bd = createPanel(stageBd);
   br = createPanel(stageBr);
 
   modeSelect.value = "dual";
@@ -1465,6 +1741,19 @@ async function main() {
     if (viewerMode !== "experiment") return;
     await loadExperiment(experimentSelect.value, { resetRef: true });
   });
+  catalogSearchInput?.addEventListener("input", () => {
+    applyCatalogFilter();
+  });
+  catalogSearchInput?.addEventListener("keydown", async (ev) => {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    applyCatalogFilter();
+    if (viewerMode !== "experiment") return;
+    const id = experimentSelect?.value;
+    if (id && experimentById.has(id)) {
+      await loadExperiment(id, { resetRef: true });
+    }
+  });
 
   modeSelect.addEventListener("change", async () => {
     if (viewerMode === "experiment") return;
@@ -1474,16 +1763,7 @@ async function main() {
     const tasks = [];
     for (const panel of followerPanels()) {
       if (panel.splat && panel.methodId) continue;
-      const sel =
-        panel === tc
-          ? tcSelect
-          : panel === right
-            ? rightSelect
-            : panel === bl
-              ? blSelect
-              : panel === bc
-                ? bcSelect
-                : brSelect;
+      const sel = selectForPanel(panel);
       if (sel) tasks.push(ensurePanelLoaded(panel, sel.value, { fitCamera: false }));
     }
     await Promise.all(tasks);
@@ -1496,8 +1776,10 @@ async function main() {
   });
   bindFollowerSelect(rightSelect, right);
   bindFollowerSelect(tcSelect, tc);
+  bindFollowerSelect(tdSelect, td);
   bindFollowerSelect(blSelect, bl);
   bindFollowerSelect(bcSelect, bc);
+  bindFollowerSelect(bdSelect, bd);
   bindFollowerSelect(brSelect, br);
   resetBtn.addEventListener("click", () => {
     if (!defaultCamPose) return;
